@@ -127,7 +127,7 @@ function renderLabel() {
   $("#label-side").querySelectorAll("button").forEach((b) => (b.onclick = () => { curCase = b.dataset.id; renderLabel(); }));
 
   const c = caseById[curCase];
-  const l = (sys && findLabel(c.id, sys)) || { answer: "", level_given: "", must_hit: c.must.map(() => 0), must_not_hit: c.must_not.map(() => 0), tags: [], cause: "", note: "" };
+  const l = (sys && findLabel(c.id, sys)) || { answer: (store.answers || {})[sys + "|" + c.id] || "", level_given: "", must_hit: c.must.map(() => 0), must_not_hit: c.must_not.map(() => 0), tags: [], cause: "", note: "" };
   $("#label-main").innerHTML = `
     <div class="head" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <h3 style="margin:0">${c.id} · ${esc(EV.categories[c.category])}</h3><span class="muted">${esc(c.test_point)}</span>
@@ -210,7 +210,7 @@ $("#btn-import").onchange = async (e) => {
   try {
     const d = JSON.parse(await f.text());
     if (!Array.isArray(d.labels)) throw new Error();
-    store = { meta: d.meta || {}, labels: d.labels, gsb: d.gsb || [], judge: d.judge || [] };
+    store = { meta: d.meta || {}, labels: d.labels, gsb: d.gsb || [], judge: d.judge || [], answers: d.answers || {} };
     save(); renderLabel(); renderGSB();
   } catch (err) { alert("文件格式不对：需要包含 labels 数组的 JSON"); }
   e.target.value = "";
