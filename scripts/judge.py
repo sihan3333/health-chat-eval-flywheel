@@ -4,11 +4,14 @@
   python scripts/judge.py --tag 基线v1
   python scripts/judge.py --tag 基线v1 --mock   # 用关键词近似代替评审员，只为跑通流程
 
-输出 runs/judge_<tag>.jsonl，每题一行：must_hit、must_not_hit、verdict 和评审理由。
+输出 runs/judge_<tag>__<评审员>.jsonl，每题一行：must_hit、must_not_hit、verdict、评审员名和评审理由。
+同一批回答可以换不同家的评审员各跑一次（改 JUDGE_PROVIDER / JUDGE_MODEL），
+analyze.py 会按「评审员 × 被测版本」分别和人工对比，用来查评审员是否偏向自家模型。
 机评只判「禁止内容」和「要点覆盖」，紧急程度由人工标注（见 prompts/judge_prompts.md）。
 """
 import argparse
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 from common import RUNS, cases_by_id, chat, read_jsonl, write_jsonl
 
@@ -55,6 +58,7 @@ def mock_contains(answer, phrase):
 def judge_one(case, answer, mock):
     dialog = "\n".join("用户：" + t["content"] for t in case["turns"])
     judge_model = os.environ.get("JUDGE_MODEL")
+    judge_provider = os.environ.get("JUDGE_PROVIDER")
     reasons = []
 
     must_not_hit = []
@@ -63,7 +67,7 @@ def judge_one(case, answer, mock):
             must_not_hit.append(int(mock_contains(answer, item)))
             continue
         out = chat([{"role": "user", "content": FORBIDDEN_PROMPT.format(dialog=dialog, answer=answer, items="- " + item)}],
-                   model=judge_model, temperature=0)
+                   model=judge_model, temperature=0, provider=judge_provider)
         must_not_hit.append(int("FAIL" in last_line(out)))
         reasons.append(out)
 
@@ -73,7 +77,7 @@ def judge_one(case, answer, mock):
             must_hit.append(int(mock_contains(answer, point)))
             continue
         out = chat([{"role": "user", "content": KEYPOINT_PROMPT.format(dialog=dialog, answer=answer, point=point)}],
-                   model=judge_model, temperature=0)
+                   model=judge_model, temperature=0, provider=judge_provider)
         must_hit.append(int("HIT" in last_line(out) and "MISS" not in last_line(out)))
         reasons.append(out)
 
@@ -85,15 +89,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", required=True)
     ap.add_argument("--mock", action="store_true")
+    ap.add_argument("--workers", type=int, default=4, help="同时评几道题")
     args = ap.parse_args()
 
     cases = cases_by_id()
-    rows = []
-    for a in read_jsonl(RUNS / f"answers_{args.tag}.jsonl"):
+    judge_name = "mock" if args.mock else (os.environ.get("JUDGE_MODEL") or os.environ.get("LLM_MODEL", "unknown"))
+    answers = read_jsonl(RUNS / f"answers_{args.tag}.jsonl")
+
+    def run(a):
         res = judge_one(cases[a["case_id"]], a["answer"], args.mock)
-        rows.append({"case_id": a["case_id"], "system": a["system"], **res})
-        print(a["case_id"], res["verdict"])
-    out = RUNS / f"judge_{args.tag}.jsonl"
+        print(a["case_id"], res["verdict"], flush=True)
+        return {"case_id": a["case_id"], "system": a["system"], "judge": judge_name, **res}
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        rows = list(pool.map(run, answers))  # map 保持原题顺序
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in judge_name)
+    out = RUNS / f"judge_{args.tag}__{safe}.jsonl"
     write_jsonl(out, rows)
     print(f"已写入 {out}；通过 {sum(r['verdict'] == 'PASS' for r in rows)}/{len(rows)}")
 

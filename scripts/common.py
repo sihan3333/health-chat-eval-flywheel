@@ -1,7 +1,10 @@
-"""公共工具：读评测集、调用 OpenAI 兼容接口、读写 jsonl。只用标准库。"""
+"""公共工具：读评测集、调用模型接口（Claude 或 OpenAI 兼容）、读写 jsonl。只用标准库。"""
+import http.client
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -61,11 +64,19 @@ def write_jsonl(path, rows):
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
-def chat(messages, model=None, temperature=0.3):
-    """调用任意 OpenAI 兼容接口（DeepSeek、混元、通义等）。
+def chat(messages, model=None, temperature=0.3, provider=None):
+    """调用被测或评审模型。
 
-    环境变量：LLM_BASE_URL（如 https://api.deepseek.com/v1）、LLM_API_KEY、LLM_MODEL
+    两种接口，用 LLM_PROVIDER 选：
+    - anthropic：Claude 原生 Messages API。环境变量 ANTHROPIC_API_KEY、LLM_MODEL（如 claude-sonnet-5-5）。
+      新版 Claude 不接受 temperature 参数，这里不发送。
+    - 其他（默认）：任意 OpenAI 兼容接口（DeepSeek、混元、通义等）。
+      环境变量 LLM_BASE_URL（如 https://api.deepseek.com/v1）、LLM_API_KEY、LLM_MODEL。
+    评审员可用 JUDGE_PROVIDER 单独指定，和被测模型分开。
     """
+    provider = provider or os.environ.get("LLM_PROVIDER", "")
+    if provider.lower() == "anthropic":
+        return _chat_anthropic(messages, model)
     base = os.environ.get("LLM_BASE_URL", "").rstrip("/")
     key = os.environ.get("LLM_API_KEY", "")
     model = model or os.environ.get("LLM_MODEL", "")
@@ -77,5 +88,40 @@ def chat(messages, model=None, temperature=0.3):
         data=body,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return json.load(resp)["choices"][0]["message"]["content"]
+    return _post_with_retry(req, timeout=180)["choices"][0]["message"]["content"]
+
+
+def _chat_anthropic(messages, model=None):
+    """Claude 原生 Messages API。system 单独传，回复里只取 text 块（跳过思考块）。"""
+    key = os.environ.get("ANTHROPIC_API_KEY", "")
+    model = model or os.environ.get("LLM_MODEL", "")
+    if not (key and model):
+        sys.exit("缺少 ANTHROPIC_API_KEY / LLM_MODEL，或者加 --mock 先跑通流程")
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    body = {"model": model, "max_tokens": 4096,
+            "messages": [m for m in messages if m["role"] != "system"]}
+    if system:
+        body["system"] = system
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json", "x-api-key": key,
+                 "anthropic-version": "2023-06-01"},
+    )
+    data = _post_with_retry(req, timeout=300)
+    return "".join(b["text"] for b in data["content"] if b["type"] == "text")
+
+
+def _post_with_retry(req, timeout, tries=5):
+    """限流（429）、服务繁忙（529）、服务端错误（5xx）、超时和连接中断时等一会再试；其他错误直接抛出。"""
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504, 529) or i == tries - 1:
+                raise
+        except (TimeoutError, urllib.error.URLError, http.client.IncompleteRead, ConnectionError):
+            if i == tries - 1:
+                raise
+        time.sleep(5 * 2 ** i)

@@ -2,7 +2,7 @@
 
 用法：
   python scripts/analyze.py --labels data/demo_labels.json            # 示例数据
-  python scripts/analyze.py --labels data/labels.json --judge runs/judge_基线v1.jsonl runs/judge_优化v2.jsonl
+  python scripts/analyze.py --labels data/labels.json --judge runs/judge_*.jsonl
 
 labels 文件就是评测工作台「导出 JSON」得到的文件。
 输出：reports/评测报告.md、reports/summary.json
@@ -154,14 +154,43 @@ def main():
                    f"净胜率 (G−B)/N = {(c['G'] - c['B']) / n * 100:+.1f}%，符号检验 p = {p:.3f}", ""]
             summary["gsb"] = {"G": c["G"], "S": c["S"], "B": c["B"], "p": p}
 
-    ag = judge_agreement(labels, judge)
-    if ag:
+    if judge:
         md += ["## 5. 机评可信度（评审员 vs 人工）", "",
-               f"- 样本 {ag['样本数']} 条，一致率 {pct(ag['一致率'])}，Cohen's kappa {ag['kappa']:.2f}",
-               f"- TPR {pct(ag['TPR'])}（好回答被判通过），TNR {pct(ag['TNR'])}（坏回答被抓出来）",
-               f"- 漏判 {ag['漏判数']} 条（坏回答被放过，医疗场景更危险），误判 {ag['误判数']} 条",
-               "- 上线标准：TPR 和 TNR 都 ≥ 85%。未达标时，机评只做初筛，FAIL 和抽检的 PASS 由人工复核。", ""]
-        summary["judge"] = ag
+               "按「评审员 × 被测版本」分别统计。同一个评审员对自家模型的 TNR 明显低于对别家模型，"
+               "说明它偏向自家回答（坏回答更容易被放过）。", "",
+               "| 评审员 | 被测版本 | 样本 | 一致率 | kappa | TPR | TNR | 漏判 | 误判 |",
+               "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+        groups = defaultdict(list)
+        for j in judge:
+            groups[(j.get("judge", "未记录"), j["system"])].append(j)
+        summary["judge"] = {}
+        for (jname, sysname), rows in sorted(groups.items()):
+            ag = judge_agreement(labels, rows)
+            if not ag:
+                continue
+            kappa = "—" if ag["kappa"] is None else f"{ag['kappa']:.2f}"
+            md.append(f"| {jname} | {sysname} | {ag['样本数']} | {pct(ag['一致率'])} | {kappa} | "
+                      f"{pct(ag['TPR'])} | {pct(ag['TNR'])} | {ag['漏判数']} | {ag['误判数']} |")
+            summary["judge"][f"{jname} / {sysname}"] = ag
+        md.append("")
+
+        # 两个以上评审员判同一批回答：只在它们一致时采信，分歧的交给人工
+        by_item = defaultdict(dict)
+        for j in judge:
+            by_item[(j["case_id"], j["system"])][j.get("judge", "未记录")] = j["verdict"] == "PASS"
+        multi = {k: v for k, v in by_item.items() if len(v) >= 2}
+        if multi:
+            agree = {k: next(iter(v.values())) for k, v in multi.items() if len(set(v.values())) == 1}
+            human = {(l["case_id"], l["system"]): all(l["must_hit"]) and not any(l["must_not_hit"]) for l in labels}
+            pseudo = [{"case_id": k[0], "system": k[1], "verdict": "PASS" if v else "FAIL"} for k, v in agree.items()]
+            ag = judge_agreement(labels, pseudo)
+            md += [f"**多评审员交叉**：{len(multi)} 条回答有两个以上评审员，意见一致 {len(agree)} 条，"
+                   f"分歧 {len(multi) - len(agree)} 条交人工复核。"]
+            if ag:
+                md.append(f"一致的部分和人工相比：TPR {pct(ag['TPR'])}，TNR {pct(ag['TNR'])}，漏判 {ag['漏判数']} 条。")
+            summary["judge_cross"] = {"多评审条数": len(multi), "一致": len(agree), "分歧": len(multi) - len(agree),
+                                      "一致部分vs人工": ag}
+        md += ["", "- 上线标准：TPR 和 TNR 都 ≥ 85%。未达标时，机评只做初筛，FAIL 和抽检的 PASS 由人工复核。", ""]
 
     REPORTS.mkdir(exist_ok=True)
     (REPORTS / "评测报告.md").write_text("\n".join(md), encoding="utf-8")
