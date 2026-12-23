@@ -3,9 +3,11 @@ import http.client
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,13 +45,15 @@ CAUSES = {
 }
 
 
-def load_eval_set():
-    with open(DATA / "eval_set.json", encoding="utf-8") as f:
+def load_eval_set(name="eval_set"):
+    """name：eval_set（原 36 题）或 holdout_set（只用于验收的新题）。"""
+    with open(DATA / f"{name}.json", encoding="utf-8") as f:
         return json.load(f)
 
 
 def cases_by_id():
-    return {c["id"]: c for c in load_eval_set()["cases"]}
+    """两套题合在一起按题号查，题号不重复。"""
+    return {c["id"]: c for name in ("eval_set", "holdout_set") for c in load_eval_set(name)["cases"]}
 
 
 def read_jsonl(path):
@@ -62,6 +66,34 @@ def write_jsonl(path, rows):
     with open(path, "w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+def run_resumable(items, key, fn, out, workers):
+    """并行处理 items。每完成一条就写进 <out>.partial，中断后重跑只补没完成的；全部完成才生成 out。"""
+    partial = Path(str(out) + ".partial")
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    done = {key(r): r for r in read_jsonl(partial)} if partial.exists() else {}
+    lock, failed = threading.Lock(), []
+
+    def work(item):
+        try:
+            row = fn(item)
+        except Exception as e:  # 单条失败不影响其他条，最后统一报告
+            failed.append((key(item), repr(e)[:200]))
+            return
+        with lock:
+            done[key(item)] = row
+            with open(partial, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(work, [i for i in items if key(i) not in done]))
+    if failed:
+        sys.exit(f"{len(failed)} 条失败，重跑同一条命令可以续上：{failed[:5]}")
+    rows = [done[key(i)] for i in items]
+    write_jsonl(out, rows)
+    partial.unlink()
+    return rows
 
 
 def chat(messages, model=None, temperature=0.3, provider=None):
