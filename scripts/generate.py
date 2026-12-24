@@ -10,7 +10,7 @@
 import argparse
 import random
 
-from common import ROOT, RUNS, chat, load_eval_set, write_jsonl
+from common import ROOT, RUNS, chat, load_eval_set, run_resumable
 
 
 def mock_answer(case, prompt_name, rng):
@@ -27,12 +27,16 @@ def main():
     ap.add_argument("--prompt", default="v1", help="prompts/system_<prompt>.md")
     ap.add_argument("--tag", required=True, help="这一版的名字，会写进结果文件")
     ap.add_argument("--mock", action="store_true")
+    ap.add_argument("--sets", nargs="+", default=["eval_set"], help="eval_set 和/或 holdout_set")
+    ap.add_argument("--repeats", type=int, default=1, help="每题答几次")
+    ap.add_argument("--workers", type=int, default=6)
     args = ap.parse_args()
 
     system = (ROOT / "prompts" / f"system_{args.prompt}.md").read_text(encoding="utf-8")
     rng = random.Random(args.tag)
-    rows = []
-    for case in load_eval_set()["cases"]:
+
+    def answer_one(item):
+        case = item["case"]
         if args.mock:
             answer, transcript = mock_answer(case, args.prompt, rng), []
         else:
@@ -41,15 +45,19 @@ def main():
             for turn in case["turns"]:
                 messages.append(turn)
                 reply = chat(messages)
+                if not (reply or "").strip():
+                    raise ValueError("模型返回空回答")
                 messages.append({"role": "assistant", "content": reply})
                 transcript.append({"user": turn["content"], "assistant": reply})
             answer = transcript[-1]["assistant"]
-        rows.append({"case_id": case["id"], "system": args.tag, "answer": answer, "transcript": transcript})
-        print(f"{case['id']} 完成")
+        print(f"{case['id']} 第 {item['run']} 次 完成", flush=True)
+        return {"case_id": case["id"], "run": item["run"], "system": args.tag, "answer": answer, "transcript": transcript}
 
+    items = [{"case_id": c["id"], "run": r, "case": c}
+             for name in args.sets for c in load_eval_set(name)["cases"] for r in range(1, args.repeats + 1)]
     out = RUNS / f"answers_{args.tag}.jsonl"
-    write_jsonl(out, rows)
-    print(f"已写入 {out}")
+    rows = run_resumable(items, lambda x: (x["case_id"], x["run"]), answer_one, out, 1 if args.mock else args.workers)
+    print(f"已写入 {out}，共 {len(rows)} 条")
 
 
 if __name__ == "__main__":
